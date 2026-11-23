@@ -36,7 +36,7 @@ func (l *testLogger) Log(keyValues ...interface{}) error {
 	line := "level=debug"
 
 	for i := 0; i < len(keyValues); i += 2 {
-		line += " " + fmt.Sprintf("%s=%s", keyValues[i], keyValues[i+1])
+		line += " " + fmt.Sprintf("%s=%v", keyValues[i], keyValues[i+1])
 	}
 
 	l.l.Println(line)

@@ -335,8 +335,17 @@ func (msg *PKIMessage) parseMessageType() error {
 	}
 }
 
-// DecryptPKIEnvelope decrypts the PKCS#7 envelopedData inside the SCEP PKIMessage
-func (msg *PKIMessage) DecryptPKIEnvelope(cert *x509.Certificate, key crypto.PrivateKey) error {
+// DecryptPKIEnvelope decrypts the PKCS#7 envelopedData inside the SCEP
+// PKIMessage, which must have been created by ParsePKIMessage.
+//
+// For PKCSReq, UpdateReq and RenewalReq it populates CSRReqMessage; for
+// CertRep it populates CertRepMessage.Certificate and leaves CSRReqMessage
+// nil. Servers MUST reject message types they don't handle, including
+// CertRep, before calling DecryptPKIEnvelope.
+//
+// Decryption and parsing failures return a *PKIEnvelopeError; its cause is
+// for server-side logs only.
+func (msg *PKIMessage) DecryptPKIEnvelope(cert *x509.Certificate, key crypto.PrivateKey) (err error) {
 	if cert == nil {
 		return errors.New("scep: cert must not be nil")
 	}
@@ -350,52 +359,107 @@ func (msg *PKIMessage) DecryptPKIEnvelope(cert *x509.Certificate, key crypto.Pri
 	if _, ok := decrypter.Public().(*rsa.PublicKey); !ok {
 		return fmt.Errorf("scep: key.Public() returned type %T; expected *rsa.PublicKey", decrypter.Public())
 	}
+	if msg.p7 == nil {
+		return errors.New("scep: message must be created using ParsePKIMessage")
+	}
 
 	p7, err := pkcs7.Parse(msg.p7.Content)
 	if err != nil {
-		return err
-	}
-	msg.pkiEnvelope, err = p7.Decrypt(cert, key)
-	if err != nil {
-		return err
+		return fmt.Errorf("scep: failed parsing content: %w", err)
 	}
 
 	logKeyVals := []interface{}{
 		"msg", "decrypt pkiEnvelope",
 	}
-	defer func() { _ = msg.logger.Log(logKeyVals...) }()
+	defer func() {
+		if err != nil {
+			logKeyVals = append(logKeyVals, "error", err.Error())
+		}
+		_ = msg.logger.Log(logKeyVals...)
+	}()
 
+	// return early on unsupported and unexpected message types
 	switch msg.MessageType {
-	case CertRep:
+	default:
+		return errUnknownMessageType
+	case GetCRL, GetCert, CertPoll:
+		return errNotImplemented
+	case CertRep, PKCSReq, UpdateReq, RenewalReq:
+		// supported message types are handled after the switch
+	}
+
+	data, err := decrypt(p7, cert, decrypter)
+	if err != nil {
+		return &PKIEnvelopeError{cause: fmt.Errorf("scep: error decrypting encrypted pkcs7 content: %w", err)}
+	}
+
+	msg.pkiEnvelope = data
+
+	if msg.MessageType == CertRep {
 		certs, err := CACerts(msg.pkiEnvelope)
 		if err != nil {
-			return err
+			return &PKIEnvelopeError{cause: fmt.Errorf("scep: failed parsing CA certificates: %w", err)}
+		}
+		if len(certs) == 0 {
+			return &PKIEnvelopeError{cause: errors.New("scep: no CA certificates parsed")}
 		}
 		msg.Certificate = certs[0]
 		logKeyVals = append(logKeyVals, "ca_certs", len(certs))
 		return nil
-	case PKCSReq, UpdateReq, RenewalReq:
-		csr, err := x509.ParseCertificateRequest(msg.pkiEnvelope)
-		if err != nil {
-			return fmt.Errorf("scep: parse CSR from pkiEnvelope: %w", err)
-		}
-		// check for challengePassword
-		cp, err := x509util.ParseChallengePassword(msg.pkiEnvelope)
-		if err != nil {
-			return fmt.Errorf("scep: parse challenge password in pkiEnvelope: %w", err)
-		}
-		msg.CSRReqMessage = &CSRReqMessage{
-			RawDecrypted:      msg.pkiEnvelope,
-			CSR:               csr,
-			ChallengePassword: cp,
-		}
-		logKeyVals = append(logKeyVals, "has_challenge", cp != "")
-		return nil
-	case GetCRL, GetCert, CertPoll:
-		return errNotImplemented
-	default:
-		return errUnknownMessageType
 	}
+
+	csr, err := x509.ParseCertificateRequest(msg.pkiEnvelope)
+	if err != nil {
+		return &PKIEnvelopeError{cause: fmt.Errorf("scep: parse CSR from pkiEnvelope: %w", err)}
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return &PKIEnvelopeError{cause: fmt.Errorf("scep: invalid CSR signature: %w", err)}
+	}
+	// check for challengePassword
+	cp, err := x509util.ParseChallengePassword(msg.pkiEnvelope)
+	if err != nil {
+		return &PKIEnvelopeError{cause: fmt.Errorf("scep: parse challenge password in pkiEnvelope: %w", err)}
+	}
+	msg.CSRReqMessage = &CSRReqMessage{
+		RawDecrypted:      msg.pkiEnvelope,
+		CSR:               csr,
+		ChallengePassword: cp,
+	}
+	logKeyVals = append(logKeyVals, "has_challenge", cp != "")
+	return nil
+}
+
+// PKIEnvelopeError is returned by DecryptPKIEnvelope when the pkiEnvelope
+// cannot be decrypted or its content is invalid. Its Error text is the same
+// for every cause; the cause is available through errors.Unwrap and is meant
+// for server-side logs only.
+type PKIEnvelopeError struct {
+	cause error
+}
+
+func (e *PKIEnvelopeError) Error() string {
+	return "scep: failed processing pkiEnvelope"
+}
+
+func (e *PKIEnvelopeError) Unwrap() error {
+	return e.cause
+}
+
+var errDecryption = errors.New("decryption error")
+
+func decrypt(p7 *pkcs7.PKCS7, cert *x509.Certificate, decrypter crypto.Decrypter) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%w: %v", errDecryption, r)
+		}
+	}()
+
+	data, err = p7.Decrypt(cert, decrypter)
+	if err != nil {
+		return nil, err
+	}
+
+	return data, nil
 }
 
 // Fail returns a new PKIMessage with CertRep data indicating a failure

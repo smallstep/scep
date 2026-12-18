@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -19,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/smallstep/pkcs7"
 
 	"github.com/smallstep/scep"
 	"github.com/smallstep/scep/cryptoutil"
@@ -203,6 +206,78 @@ func TestDecryptPKIEnvelopeCert(t *testing.T) {
 	// if err != nil {
 	// 	t.Fatal(err)
 	// }
+}
+
+// A CertRep whose pkiEnvelope is a degenerate PKCS#7 carrying no certificates
+// must be reported as an error instead of indexing an empty slice.
+func TestDecryptPKIEnvelopeCert_NoCertificates(t *testing.T) {
+	const caKeyUsage = x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
+	caCert, caKey := createCaCertWithKeyUsage(t, caKeyUsage)
+	clientCert, clientKey := loadClientCredentials(t)
+
+	certRep := newCertRepWithoutCertificates(t, caCert, caKey, clientCert)
+
+	msg, err := scep.ParsePKIMessage(certRep, scep.WithCACerts([]*x509.Certificate{caCert}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.MessageType != scep.CertRep {
+		t.Fatalf("got messageType %s, want %s", msg.MessageType, scep.CertRep)
+	}
+
+	err = msg.DecryptPKIEnvelope(clientCert, clientKey)
+	if err == nil {
+		t.Fatal("expected an error for a pkiEnvelope without certificates")
+	}
+	if !strings.Contains(err.Error(), "must include at least one certificate") {
+		t.Errorf("unexpected error %q", err)
+	}
+}
+
+// newCertRepWithoutCertificates builds a signed CertRep whose encrypted
+// pkiEnvelope is a degenerate PKCS#7 with an empty certificate list, which is
+// what a broken SCEP server can reply with.
+func newCertRepWithoutCertificates(t *testing.T, caCert *x509.Certificate, caKey *rsa.PrivateKey, recipient *x509.Certificate) []byte {
+	t.Helper()
+
+	degenerate, err := scep.DegenerateCertificates([]*x509.Certificate{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := pkcs7.Encrypt(degenerate, []*x509.Certificate{recipient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedData, err := pkcs7.NewSignedData(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		oidMessageType    = asn1.ObjectIdentifier{2, 16, 840, 1, 113733, 1, 9, 2}
+		oidPKIStatus      = asn1.ObjectIdentifier{2, 16, 840, 1, 113733, 1, 9, 3}
+		oidSenderNonce    = asn1.ObjectIdentifier{2, 16, 840, 1, 113733, 1, 9, 5}
+		oidRecipientNonce = asn1.ObjectIdentifier{2, 16, 840, 1, 113733, 1, 9, 6}
+		oidTransactionID  = asn1.ObjectIdentifier{2, 16, 840, 1, 113733, 1, 9, 7}
+	)
+	nonce := []byte("0123456789abcdef")
+	config := pkcs7.SignerInfoConfig{
+		ExtraSignedAttributes: []pkcs7.Attribute{
+			{Type: oidTransactionID, Value: "no-certificates"},
+			{Type: oidPKIStatus, Value: scep.SUCCESS},
+			{Type: oidMessageType, Value: scep.CertRep},
+			{Type: oidSenderNonce, Value: nonce},
+			{Type: oidRecipientNonce, Value: nonce},
+		},
+	}
+	if err := signedData.AddSigner(caCert, caKey, config); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := signedData.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 func TestSignCSR(t *testing.T) {

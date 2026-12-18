@@ -403,6 +403,9 @@ func (msg *PKIMessage) DecryptPKIEnvelope(cert *x509.Certificate, key crypto.Pri
 		if len(certs) == 0 {
 			return &PKIEnvelopeError{cause: errors.New("scep: no CA certificates parsed")}
 		}
+		if len(certs) == 0 {
+			return errors.New("scep: pkiEnvelope must include at least one certificate")
+		}
 		msg.Certificate = certs[0]
 		logKeyVals = append(logKeyVals, "ca_certs", len(certs))
 		return nil
